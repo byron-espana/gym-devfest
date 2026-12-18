@@ -1,0 +1,174 @@
+# CD (BORRADOR): testing -> sandbox -> production con GitHub Environments.
+# Inerte hasta que exista la variable de repo CD_ENABLED=true.
+# Proveedor: Google Cloud (Cloud Run + Cloud SQL). Las imágenes van a Artifact Registry y
+# GitHub entra a Google sin llaves guardadas (Workload Identity Federation): ver infra/gcp/github-wif.sh.
+# Variables de repo: GCP_WIF_PROVIDER, GCP_DEPLOY_SA, GCP_PROJECT, IMAGE_REPO.
+#
+# | Ambiente   | Cuándo                       | Aprobación                          |
+# |------------|------------------------------|-------------------------------------|
+# | testing    | Se abre o actualiza un PR    | Automática si CI pasa               |
+# | sandbox    | El TL aprueba el PR          | Solo si aprueba OWNER/MEMBER/COLLABORATOR, del commit aprobado |
+# | production | Se fusiona a main            | Manual: "Required reviewers" (TL/PO) |
+#
+# La aprobación manual se configura en Settings > Environments > production, no aquí.
+# En Settings > Environments, limitar "Deployment branches" de production a main y poner
+# "Required reviewers" también en sandbox (auditoría del 17 dic).
+# Revertir: "Run workflow" con el ambiente y el tag (SHA) de una imagen anterior.
+name: Deploy
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  pull_request_review:
+    types: [submitted]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Ambiente
+        type: choice
+        options: [testing, sandbox, production]
+        required: true
+      image_tag:
+        description: SHA de una imagen ya publicada (para revertir o redesplegar)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Qué se despliega y dónde
+    if: vars.CD_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    outputs:
+      environment: ${{ steps.plan.outputs.environment }}
+      image_tag: ${{ steps.plan.outputs.image_tag }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REVIEW_STATE: ${{ github.event.review.state }}
+          # Con el repo público, cualquier cuenta de GitHub puede aprobar un PR: solo cuenta el equipo.
+          REVIEWER: ${{ github.event.review.author_association }}
+          # El commit que el TL aprobó, no el último de la rama (pudo llegar otro después).
+          REVIEWED_SHA: ${{ github.event.review.commit_id }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_ENV: ${{ inputs.environment }}
+          INPUT_TAG: ${{ inputs.image_tag }}
+        run: |
+          case "$EVENT" in
+            pull_request)        env=testing;    tag=$HEAD_SHA;   build=true ;;
+            pull_request_review)
+              case "$REVIEWER" in OWNER|MEMBER|COLLABORATOR) team=yes ;; *) team=no ;; esac
+              [ "$REVIEW_STATE" = approved ] && [ "$team" = yes ] && env=sandbox && tag=$REVIEWED_SHA && build=true ;;
+            push)                env=production; tag=$GITHUB_SHA; build=true ;;
+            workflow_dispatch)   env=$INPUT_ENV; tag=$INPUT_TAG;  build=false ;;
+          esac
+          echo "environment=${env:-}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${tag:-}" >> "$GITHUB_OUTPUT"
+          echo "build=${build:-false}" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    name: Imagen (api y admin)
+    needs: [plan, ci]
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # token de GitHub que Google canjea por un permiso temporal
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.plan.outputs.image_tag }}
+      - uses: docker/setup-buildx-action@v3
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+          token_format: access_token
+      - id: name
+        env:
+          IMAGE_REPO: ${{ vars.IMAGE_REPO }}
+        run: |
+          echo "repo=$IMAGE_REPO" >> "$GITHUB_OUTPUT"
+          echo "registry=${IMAGE_REPO%%/*}" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.name.outputs.registry }}
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+      # Mismo Dockerfile que docker compose en local: api y admin para correr, tools para migraciones.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/docker/Dockerfile
+          target: api
+          push: true
+          tags: ${{ steps.name.outputs.repo }}/api:${{ needs.plan.outputs.image_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/docker/Dockerfile
+          target: admin
+          push: true
+          tags: ${{ steps.name.outputs.repo }}/admin:${{ needs.plan.outputs.image_tag }}
+          cache-from: type=gha
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/docker/Dockerfile
+          target: tools
+          push: true
+          tags: ${{ steps.name.outputs.repo }}/tools:${{ needs.plan.outputs.image_tag }}
+          cache-from: type=gha
+
+  # Si "image" se omite (revertir), el despliegue sigue; si falla, no.
+  testing:
+    needs: [plan, image]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.environment == 'testing' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy-env.yml
+    with:
+      environment: testing
+      image_tag: ${{ needs.plan.outputs.image_tag }}
+    secrets: inherit
+
+  sandbox:
+    needs: [plan, image]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.environment == 'sandbox' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy-env.yml
+    with:
+      environment: sandbox
+      image_tag: ${{ needs.plan.outputs.image_tag }}
+    secrets: inherit
+
+  production:
+    needs: [plan, image]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.environment == 'production' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy-env.yml
+    with:
+      environment: production
+      image_tag: ${{ needs.plan.outputs.image_tag }}
+    secrets: inherit

@@ -1,0 +1,22 @@
+# Construye las imágenes en Google (Linux x86) y las publica en Artifact Registry.
+# Lo usa deploy.sh --build. Mismo Dockerfile que docker compose en local y que deploy.yml.
+# La caché de capas se guarda en el registro (imagen cache:<destino>): un cambio de código no
+# vuelve a descargar las dependencias.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        docker buildx create --use --driver docker-container >/dev/null
+        for target in api admin tools; do
+          docker buildx build -f infra/docker/Dockerfile --target "$$target" \
+            --cache-from "type=registry,ref=${_IMAGE_REPO}/cache:$$target" \
+            --cache-to "type=registry,ref=${_IMAGE_REPO}/cache:$$target,mode=max" \
+            -t "${_IMAGE_REPO}/$$target:${_TAG}" --push .
+        done
+options:
+  machineType: E2_HIGHCPU_8
+  logging: CLOUD_LOGGING_ONLY
+timeout: 1200s

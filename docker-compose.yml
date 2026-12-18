@@ -1,0 +1,98 @@
+services:
+  # Base de datos del desarrollo local (pnpm db:up).
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: mensualia
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Falta POSTGRES_PASSWORD en el .env de la raíz}
+      # Contraseña del rol de la API (mensualia_app): la usa infra/postgres/init al crear la base.
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Falta APP_DB_PASSWORD en el .env de la raíz}
+      POSTGRES_DB: mensualia
+    ports:
+      # Solo este equipo: el usuario mensualia es superusuario.
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mensualia -d mensualia"]
+      interval: 2s
+      retries: 30
+
+  # --- Sistema completo para probar (docker compose --profile app up --build) ---
+  # Usa su propia base, mensualia_demo, con los datos de demo recién sembrados.
+
+  db-setup:
+    profiles: [app]
+    image: postgres:17
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    command: >
+      sh -c "psql -h db -U mensualia -d mensualia -tc \"SELECT 1 FROM pg_database WHERE datname = 'mensualia_demo'\"
+      | grep -q 1 || psql -h db -U mensualia -d mensualia -c 'CREATE DATABASE mensualia_demo'"
+
+  migrate:
+    profiles: [app]
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile
+      target: tools
+    image: mensualia-tools
+    depends_on:
+      db-setup:
+        condition: service_completed_successfully
+    environment:
+      MIGRATION_DATABASE_URL: postgresql://mensualia:${POSTGRES_PASSWORD}@db:5432/mensualia_demo?schema=public
+      SEED_PASSWORD: ${SEED_PASSWORD:?Falta SEED_PASSWORD en el .env de la raíz}
+    command: sh -c "pnpm exec prisma migrate deploy && pnpm exec prisma db seed"
+
+  api:
+    profiles: [app]
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile
+      target: api
+    image: mensualia-api
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql://mensualia_app:${APP_DB_PASSWORD}@db:5432/mensualia_demo?schema=public
+      # Viene del .env de la raíz (ignorado por git): ver README.
+      JWT_SECRET: ${JWT_SECRET:?Falta JWT_SECRET en el .env de la raíz}
+      # La misma clave en el panel: con ella la API confía en la IP del navegador que reenvía Next.
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:?Falta INTERNAL_API_KEY en el .env de la raíz}
+      PORT: "3000"
+    # Sin puertos publicados: el navegador nunca habla con la API, solo el panel.
+    healthcheck:
+      # El panel arranca cuando la API ya responde: así la primera visita no falla.
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/v1/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 2s
+      retries: 30
+
+  admin:
+    profiles: [app]
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile
+      target: admin
+    image: mensualia-admin
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      API_URL: http://api:3000/v1
+      # El sitio público (/) muestra los planes de este negocio; el panel está en /panel.
+      BUSINESS_SLUG: gym-devfest
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:?Falta INTERNAL_API_KEY en el .env de la raíz}
+      # Local por http://localhost: sin esto Safari no reenvía la cookie de sesión.
+      # En un ambiente real (HTTPS) no se define y la cookie queda Secure.
+      COOKIE_SECURE: "false"
+    ports:
+      - "127.0.0.1:${APP_PORT:-4000}:3001" # solo este equipo: la cookie viaja sin HTTPS
+
+volumes:
+  db-data:

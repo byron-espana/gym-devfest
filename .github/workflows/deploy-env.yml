@@ -1,0 +1,58 @@
+# Despliegue a UN ambiente. Lo llama deploy.yml; no se ejecuta solo.
+# Corre el MISMO script que se usa desde local: infra/gcp/deploy.sh (Cloud Run + Cloud SQL).
+# Cambiar de nube = cambiar ese script; este workflow no sabe de Google más allá de autenticarse.
+#
+# Las claves (base, JWT e INTERNAL_API_KEY) viven en
+# Secret Manager de Google: GitHub no las guarda ni las ve. Cloud Run las monta en cada servicio.
+# Variables de repo: GCP_WIF_PROVIDER, GCP_DEPLOY_SA, GCP_PROJECT (ver infra/gcp/github-wif.sh).
+# Variable por ambiente: PUBLIC_BASE_URL (URL del panel, para la prueba de humo y el enlace del ambiente).
+name: Deploy a un ambiente
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      image_tag:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: Desplegar en ${{ inputs.environment }}
+    runs-on: ubuntu-24.04
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ vars.PUBLIC_BASE_URL }}
+    # Un despliegue a la vez por ambiente; nunca se cancela uno a medias.
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.image_tag }}
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      # Migraciones (job de Cloud Run), luego la API y el panel. Nunca se siembra la demo desde CI.
+      # Las migraciones deben ser compatibles con la versión anterior, que sigue sirviendo mientras tanto.
+      - name: Desplegar API y panel
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          GCP_PROJECT: ${{ vars.GCP_PROJECT }}
+        run: infra/gcp/deploy.sh
+
+      - name: Prueba de humo
+        if: vars.PUBLIC_BASE_URL != ''
+        run: curl -fsS --retry 5 --retry-delay 5 -o /dev/null "${{ vars.PUBLIC_BASE_URL }}/login"

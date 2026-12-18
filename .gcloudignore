@@ -1,0 +1,7 @@
+# Lo que NO se sube a Cloud Build (deploy.sh --build). Mismo criterio que .dockerignore.
+.git
+.gitignore
+.gcloudignore
+.claude
+docs
+#!include:.gitignore

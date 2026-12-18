@@ -1,0 +1,184 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Un negocio que usa Mensualia: un gimnasio, una academia, un coworking.
+/// Es el tenant: todos los demás datos cuelgan de un Business.
+model Business {
+  id            String         @id @default(uuid()) @db.Uuid
+  name          String
+  /// Identifica al negocio en su sitio público, sin sesión: "gym-devfest".
+  slug          String         @unique
+  /// Cómo llama el negocio a sus clientes: "socio", "alumno", "miembro".
+  memberLabel   String         @default("socio") @map("member_label")
+  timeZone      String         @default("America/Guayaquil") @map("time_zone")
+  createdAt     DateTime       @default(now()) @map("created_at")
+  users         User[]
+  members       Member[]
+  plans         Plan[]
+  subscriptions Subscription[]
+  payments      Payment[]
+
+  @@map("businesses")
+}
+
+enum Role {
+  OWNER
+  STAFF
+}
+
+/// Persona del negocio que entra al panel: el dueño o la recepción.
+model User {
+  id           String    @id @default(uuid()) @db.Uuid
+  businessId   String    @map("business_id") @db.Uuid
+  business     Business  @relation(fields: [businessId], references: [id])
+  /// Siempre en minúsculas: el login compara en minúsculas. Es único entre todos los negocios.
+  email        String    @unique
+  name         String
+  passwordHash String    @map("password_hash")
+  role         Role
+  createdAt    DateTime  @default(now()) @map("created_at")
+  payments     Payment[]
+
+  @@index([businessId])
+  @@map("users")
+}
+
+enum DocumentType {
+  CEDULA
+  PASSPORT
+}
+
+/// Cliente del negocio: un socio del gimnasio, un alumno de la academia.
+/// Protegido con Row Level Security: solo lo ve su negocio.
+model Member {
+  id            String         @id @default(uuid()) @db.Uuid
+  businessId    String         @map("business_id") @db.Uuid
+  business      Business       @relation(fields: [businessId], references: [id])
+  firstName     String         @map("first_name")
+  lastName      String         @map("last_name")
+  documentType  DocumentType   @default(CEDULA) @map("document_type")
+  documentId    String         @map("document_id")
+  /// Número de WhatsApp en formato E.164 (+593...). Identifica al socio dentro del negocio.
+  phone         String
+  email         String
+  createdAt     DateTime       @default(now()) @map("created_at")
+  updatedAt     DateTime       @updatedAt @map("updated_at")
+  subscriptions Subscription[]
+
+  @@unique([businessId, phone])
+  @@unique([businessId, documentType, documentId])
+  @@unique([businessId, id])
+  @@index([businessId, createdAt(sort: Desc)])
+  @@map("members")
+}
+
+/// Lo que vende el negocio: "Mensual ilimitado", "Trimestral", "Anual".
+/// Los montos van en centavos. El precio incluye IVA; base e IVA se guardan ya separados.
+model Plan {
+  id             String         @id @default(uuid()) @db.Uuid
+  businessId     String         @map("business_id") @db.Uuid
+  business       Business       @relation(fields: [businessId], references: [id])
+  name           String
+  description    String         @default("")
+  /// Precio final con IVA.
+  priceCents     Int            @map("price_cents")
+  /// Parte gravada con IVA.
+  baseCents      Int            @map("base_cents")
+  /// IVA. Todo plan grava IVA.
+  vatCents       Int            @map("vat_cents")
+  /// Tasa de IVA usada al separar el precio. Si la tasa cambia, queda registro de la anterior.
+  vatRate        Int            @default(15) @map("vat_rate")
+  /// Cada cuántos meses se cobra: 1, 3, 6 o 12.
+  intervalMonths Int            @default(1) @map("interval_months")
+  /// Un plan inactivo no se ofrece a nuevos socios, pero sus suscripciones siguen.
+  active         Boolean        @default(true)
+  createdAt      DateTime       @default(now()) @map("created_at")
+  updatedAt      DateTime       @updatedAt @map("updated_at")
+  subscriptions  Subscription[]
+
+  @@unique([businessId, name])
+  @@unique([businessId, id])
+  @@map("plans")
+}
+
+/// PAST_DUE (vencida) no se guarda: se deduce de next_billing_date (ver domain/subscription.ts).
+enum SubscriptionStatus {
+  PENDING
+  ACTIVE
+  CANCELED
+}
+
+enum PaymentMethod {
+  CASH
+  TRANSFER
+}
+
+/// Un socio suscrito a un plan. Guarda su propio precio: si el plan cambia, la suscripción no.
+model Subscription {
+  id              String             @id @default(uuid()) @db.Uuid
+  businessId      String             @map("business_id") @db.Uuid
+  business        Business           @relation(fields: [businessId], references: [id])
+  memberId        String             @map("member_id") @db.Uuid
+  // FK compuestas con business_id: la base impide mezclar datos de dos negocios.
+  member          Member             @relation(fields: [businessId, memberId], references: [businessId, id])
+  planId          String             @map("plan_id") @db.Uuid
+  plan            Plan               @relation(fields: [businessId, planId], references: [businessId, id])
+  status          SubscriptionStatus @default(PENDING)
+  priceCents      Int                @map("price_cents")
+  baseCents       Int                @map("base_cents")
+  vatCents        Int                @map("vat_cents")
+  intervalMonths  Int                @map("interval_months")
+  /// Día en que vence lo pagado y toca cobrar de nuevo.
+  nextBillingDate DateTime?          @map("next_billing_date") @db.Date
+  /// Día del mes en que se cobra; se conserva aunque un mes no lo tenga (31 → 28 → 31).
+  billingDay      Int?               @map("billing_day")
+  /// Día en que se pidió cancelar.
+  canceledOn      DateTime?          @map("canceled_on") @db.Date
+  /// Primer día SIN acceso de una suscripción cancelada (exclusivo): sigue al día hasta el día anterior.
+  endsOn          DateTime?          @map("ends_on") @db.Date
+  createdAt       DateTime           @default(now()) @map("created_at")
+  updatedAt       DateTime           @updatedAt @map("updated_at")
+  payments        Payment[]
+
+  @@unique([businessId, id])
+  @@index([businessId, status, nextBillingDate])
+  @@index([businessId, createdAt(sort: Desc)])
+  @@index([memberId])
+  @@map("subscriptions")
+}
+
+/// Un pago registrado. Es inmutable: la API puede crearlo pero no modificarlo ni borrarlo.
+model Payment {
+  id             String        @id @default(uuid()) @db.Uuid
+  businessId     String        @map("business_id") @db.Uuid
+  business       Business      @relation(fields: [businessId], references: [id])
+  subscriptionId String        @map("subscription_id") @db.Uuid
+  subscription   Subscription  @relation(fields: [businessId, subscriptionId], references: [businessId, id])
+  amountCents    Int           @map("amount_cents")
+  baseCents      Int           @map("base_cents")
+  vatCents       Int           @map("vat_cents")
+  method         PaymentMethod
+  /// Número de transferencia o comprobante.
+  reference      String        @default("")
+  paidOn         DateTime      @map("paid_on") @db.Date
+  periodStart    DateTime      @map("period_start") @db.Date
+  periodEnd      DateTime      @map("period_end") @db.Date
+  /// Evita registrar dos veces el mismo pago (doble clic, reintento): ADR-0002, regla 4.
+  idempotencyKey String        @map("idempotency_key")
+  /// Huella del pago pedido con esa clave: la misma clave con otro contenido se rechaza.
+  requestHash    String        @map("request_hash")
+  registeredById String        @map("registered_by_id") @db.Uuid
+  registeredBy   User          @relation(fields: [registeredById], references: [id], onDelete: Restrict)
+  createdAt      DateTime      @default(now()) @map("created_at")
+
+  @@unique([businessId, idempotencyKey])
+  @@index([businessId, paidOn])
+  @@index([subscriptionId])
+  @@map("payments")
+}

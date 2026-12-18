@@ -1,0 +1,127 @@
+# CI: la barrera automática antes de que un humano revise el PR.
+# Corre lo mismo que se corre en local (ver README > Pruebas).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ["feature/**"]
+  # Lo reutiliza deploy.yml: nada se despliega sin CI en verde.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Incluye el evento: al llamarlo deploy.yml, la revisión del TL no cancela el CI del PR.
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # La misma versión de Node que la imagen (infra/docker/Dockerfile).
+  NODE_VERSION: "24"
+
+jobs:
+  checks:
+    name: Lint, tipos, unitarias y build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      # Toma la versión de pnpm de "packageManager" en package.json.
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      # También genera el cliente de Prisma (postinstall) y compila shared (prepare).
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Tipos
+        run: |
+          pnpm --filter @mensualia/shared exec tsc --noEmit
+          pnpm --filter @mensualia/api exec tsc --noEmit
+          # El panel necesita los tipos de rutas que genera Next (LayoutProps, PageProps).
+          pnpm --filter @mensualia/admin exec next typegen
+          pnpm --filter @mensualia/admin exec tsc --noEmit
+
+      - name: Pruebas unitarias (shared, api y admin)
+        run: |
+          pnpm --filter @mensualia/shared test
+          pnpm --filter @mensualia/api test
+          pnpm --filter @mensualia/admin test
+
+      - name: Build
+        run: |
+          pnpm --filter @mensualia/api build
+          pnpm --filter @mensualia/admin build
+
+  e2e:
+    name: E2E de la API contra Postgres
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        # Igual que docker-compose.yml, sin contraseñas: solo existe durante el job y confía en el runner.
+        image: postgres:17
+        env:
+          POSTGRES_USER: mensualia
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: mensualia
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U mensualia -d mensualia"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # Sin contraseñas: el Postgres del job confía en las conexiones del runner.
+      # Migraciones y semilla con el rol dueño; la API con mensualia_app, sin privilegios, para que aplique RLS.
+      MIGRATION_DATABASE_URL: postgresql://mensualia@localhost:5432/mensualia_test?schema=public
+      DATABASE_URL: postgresql://mensualia_app@localhost:5432/mensualia_test?schema=public
+      JWT_SECRET: secreto-solo-para-pruebas-e2e-de-al-menos-32-caracteres
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      # En local lo hace docker-entrypoint-initdb.d; un service container no puede montar el repo.
+      - name: Crear el rol de la API y la base de pruebas
+        env:
+          PGHOST: localhost
+          POSTGRES_USER: mensualia
+          POSTGRES_DB: mensualia
+        run: |
+          # El rol de la API recibe una contraseña aleatoria: con trust no se usa, pero nunca va en el repo.
+          APP_DB_PASSWORD="$(openssl rand -hex 24)" bash infra/postgres/init/01-app-role.sh
+          psql -U mensualia -d mensualia -v ON_ERROR_STOP=1 -f infra/postgres/init/02-test-database.sql
+
+      # Si la API corriera como superusuario, RLS no aplicaría y las pruebas de aislamiento pasarían en falso.
+      - name: Verificar que la API no es superusuario
+        run: |
+          # psql no acepta el parámetro ?schema= de Prisma: se quita.
+          test "$(psql "${DATABASE_URL%%\?*}" -tAc 'SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user')" = "f"
+
+      # global-setup también migra, pero oculta la salida: aquí un fallo de migración se ve en el log.
+      - name: Migraciones
+        working-directory: apps/api
+        run: pnpm exec prisma migrate deploy
+
+      - name: Pruebas e2e
+        run: pnpm --filter @mensualia/api test:e2e
